@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FM Operators — DX7 風格六運算子合成器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#10131c;color:#e8ecf6}
+header{padding:20px 16px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:1.7rem}.sub{color:#aab4cc;line-height:1.6}
+main{max-width:1100px;margin:auto;padding:12px 16px 30px;display:grid;gap:14px}
+.card{background:#1a1f2e;border:1px solid #2c3450;border-radius:14px;padding:14px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}button,select,input{font:inherit}
+button{background:#2b3a63;color:#fff;border:1px solid #46588c;border-radius:9px;padding:8px 12px;cursor:pointer}
+button:hover,button.on{background:#e07b39;border-color:#e07b39}select{background:#11162a;color:#fff;border:1px solid #46588c;border-radius:8px;padding:7px}
+label{font-size:.85rem;color:#c4cdea}.ops{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.op{background:#12172a;border:1px solid #333d63;border-radius:11px;padding:10px}.op.carrier{border-color:#e07b39}
+.op h3{margin:0 0 4px}.tag{font-size:.72rem;color:#ffb27a}.op label{display:grid;grid-template-columns:52px 1fr 38px;gap:5px;align-items:center;margin:5px 0;font-size:.75rem}
+.op output{text-align:right;color:#ffd9bd}input[type=range]{width:100%;accent-color:#e07b39}
+.keys{display:flex;overflow-x:auto;padding:6px 0}.key{flex:1 0 38px;height:120px;background:#f4f1e8;color:#222;border:1px solid #999;border-radius:0 0 6px 6px;display:flex;align-items:flex-end;justify-content:center;padding-bottom:8px;font-size:.72rem;cursor:pointer;user-select:none;touch-action:none}
+.key.black{flex-basis:26px;height:78px;background:#171923;color:#eee;margin:0 -13px;z-index:2}.key:active,.key.playing{background:#e07b39;color:#fff}
+canvas{width:100%;height:180px;background:#0a0d17;border-radius:10px;display:block}
+#routing{font-family:ui-monospace,monospace;background:#0a0d17;padding:10px;border-radius:9px;white-space:pre-wrap;line-height:1.7}
+footer{max-width:1100px;margin:auto;padding:0 16px 28px;color:#8f99b5;font-size:.82rem;line-height:1.7}
+@media(max-width:560px){.key{height:96px}.key.black{height:62px}}
+</style></head><body>
+<header><h1>🎛️ FM Operators</h1>
+<p class="sub">DX7 風格六運算子（Operator）FM 合成：選擇演算法路由、調整每個運算子的頻率比／電平／ADSR 包絡，用鍵盤演奏並觀察頻譜。調變器（Modulator）不直接發聲，而是改變載波（Carrier）的相位，產生 fc ± k·fm 的邊帶。</p></header>
+<main>
+<section class="card"><div class="row">
+<label>演算法 <select id="alg"></select></label>
+<label>預設音色 <select id="preset"></select></label>
+<button id="loadPreset">載入預設</button>
+<label>回授 Feedback <input id="feedback" type="range" min="0" max="1" step="0.01" value="0.1" style="width:110px"> <output id="fbOut">0.10</output></label>
+<label>主音量 <input id="vol" type="range" min="0" max="1" step="0.01" value="0.7" style="width:90px"></label>
+<button id="demo">▶ 示範琶音</button><button id="panic">全部停止</button>
+</div><p id="algDesc" class="sub"></p><div id="routing" aria-label="路由圖"></div></section>
+
+<section class="card"><h2>六個運算子</h2><p class="sub">橘框＝載波（直接輸出）；其餘為調變器。Ratio＝相對基頻倍率（可為非整數，產生鐘聲類不諧和邊帶）；Level 對調變器代表調變指數強度、對載波代表音量。</p>
+<div class="ops" id="ops"></div></section>
+
+<section class="card"><h2>鍵盤</h2><p class="sub">點按／觸控琴鍵，或用電腦鍵盤 A W S E D F T G Y H U J K（C4 起）。放開琴鍵進入 Release。</p>
+<div class="keys" id="keys"></div><p id="now" class="sub">尚未演奏</p></section>
+
+<section class="card"><h2>頻譜</h2><canvas id="spec" width="960" height="220"></canvas>
+<div class="row" style="margin-top:8px"><button id="preview">以 C4 離線渲染預覽頻譜</button><span id="specInfo" class="sub"></span></div>
+<p class="sub">演奏時顯示 AnalyserNode 即時頻譜；預覽則用與測試相同的純 DSP 渲染函式計算 FFT。</p></section>
+</main>
+<footer>免責聲明：本頁為非營利教育／資訊用途的瀏覽器合成示範，與 Yamaha DX7 無隸屬關係；僅重現 6 運算子 FM 的核心概念（8 種簡化演算法，非原廠 32 種、包絡為 ADSR 而非 DX7 的 rate/level 包絡、無 velocity／鍵盤縮放等原廠細節），音色不保證與實機相同。請注意音量，避免長時間高音量聆聽。所有運算皆在本機瀏覽器完成，不上傳任何資料。</footer>
+<script>
+'use strict';
+/* ---------- 純 DSP / 邏輯（可測試） ---------- */
+// edges: [modulatorIndex, targetIndex]，一律高編號 -> 低編號（OP6=5 … OP1=0），故由高至低計算即拓撲序
+const ALGORITHMS=[
+ {name:'1 · 串聯塔',desc:'OP6→OP5→OP4→OP3→OP2→OP1，單一載波，調變層層疊加，音色最複雜。',edges:[[5,4],[4,3],[3,2],[2,1],[1,0]],carriers:[0]},
+ {name:'2 · 雙塔',desc:'兩座三層塔並聯輸出，適合雙層音色（亮＋暖）。',edges:[[5,4],[4,3],[2,1],[1,0]],carriers:[3,0]},
+ {name:'3 · 三對',desc:'三組調變器/載波配對，接近加法合成的控制感。',edges:[[5,4],[3,2],[1,0]],carriers:[4,2,0]},
+ {name:'4 · 一調多載',desc:'OP6 同時調變三個載波，邊帶同源但比例各異。',edges:[[5,4],[5,2],[5,0]],carriers:[4,2,0]},
+ {name:'5 · 扇入',desc:'三個調變器共同調變 OP1，邊帶密集。',edges:[[5,0],[4,0],[3,0]],carriers:[0]},
+ {name:'6 · 塔＋直通',desc:'一座四層塔加上兩個純正弦載波，保留基頻厚度。',edges:[[5,4],[4,3],[3,2]],carriers:[2,1,0]},
+ {name:'7 · 雙調單載',desc:'OP6→OP5 與 OP4 並聯調變 OP3，另有 OP2→OP1。',edges:[[5,4],[4,2],[3,2],[1,0]],carriers:[2,0]},
+ {name:'8 · 全加法',desc:'六個運算子全為載波（無 FM），等同正弦加法合成。',edges:[],carriers:[5,4,3,2,1,0]},
+];
+const midiToFreq=m=>440*Math.pow(2,(m-69)/12);
+const NOTE_NAMES=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const noteName=m=>NOTE_NAMES[((m%12)+12)%12]+(Math.floor(m/12)-1);
+function envelopeValue(t,env,gate){
+  // ADSR：gate 為按住秒數（Infinity=仍按住）；t 自 note-on 起算
+  const {a,d,s,r}=env; if(t<0)return 0;
+  const held=v=> v<a? v/Math.max(a,1e-4) : v<a+d? 1-(1-s)*((v-a)/Math.max(d,1e-4)) : s;
+  if(t<=gate)return held(t);
+  const rel=t-gate; if(rel>=r)return 0;
+  return held(gate)*(1-rel/Math.max(r,1e-4));
+}
+function sidebandFrequencies(fc,fm,n){const out=[];for(let k=-n;k<=n;k++)out.push(fc+k*fm);return out;}
+function besselJ(n,x){ // J_n(x) 級數展開，n>=0 整數
+  if(x===0)return n===0?1:0; let sum=0;
+  for(let m=0;m<40;m++){let fact=1,fact2=1;for(let i=2;i<=m;i++)fact*=i;for(let i=2;i<=m+n;i++)fact2*=i;
+    sum+=Math.pow(-1,m)*Math.pow(x/2,2*m+n)/(fact*fact2);}
+  return sum;
+}
+function validateAlgorithm(alg){
+  if(!alg||!Array.isArray(alg.edges)||!alg.carriers.length)return false;
+  const seen=new Set();
+  for(const [a,b] of alg.edges){ if(a<0||a>5||b<0||b>5||a===b)return false; if(seen.has(a+'>'+b))return false; seen.add(a+'>'+b); }
+  // DFS 檢查循環
+  const adj=[[],[],[],[],[],[]]; alg.edges.forEach(([a,b])=>adj[a].push(b));
+  const state=[0,0,0,0,0,0]; let ok=true;
+  const dfs=u=>{state[u]=1;for(const v of adj[u]){if(state[v]===1)ok=false;else if(state[v]===0)dfs(v);}state[u]=2;};
+  for(let i=0;i<6;i++)if(!state[i])dfs(i);
+  return ok && alg.carriers.every(c=>c>=0&&c<=5);
+}
+const defaultOp=(ratio,level)=>({ratio,level,a:0.01,d:0.4,s:0.5,r:0.3});
+function renderFM(opts){
+  const {freq=261.63,duration=1,sampleRate=44100,algorithm=0,feedback=0}=opts||{};
+  const ops=(opts&&opts.ops)||state.ops;
+  const alg=ALGORITHMS[algorithm]; const N=Math.max(1,Math.round(duration*sampleRate));
+  const out=new Float32Array(N); const phase=[0,0,0,0,0,0]; let prevTop=0;
+  const gate=duration*0.8;
+  const modsOf=[[],[],[],[],[],[]]; alg.edges.forEach(([a,b])=>modsOf[b].push(a));
+  for(let i=0;i<N;i++){
+    const t=i/sampleRate; const vals=[0,0,0,0,0,0];
+    for(let o=5;o>=0;o--){
+      const op=ops[o]; const f=freq*op.ratio;
+      let mod=0; for(const m of modsOf[o])mod+=vals[m]*5; // 調變指數上限約 5 rad × level
+      if(o===5)mod+=feedback*prevTop*3;
+      const env=envelopeValue(t,op,gate);
+      vals[o]=op.level*env*Math.sin(phase[o]+mod);
+      phase[o]+=2*Math.PI*f/sampleRate; if(phase[o]>1e6)phase[o]%=2*Math.PI;
+    }
+    prevTop=vals[5];
+    let sum=0; for(const c of alg.carriers)sum+=vals[c];
+    out[i]=sum/Math.max(1,Math.sqrt(alg.carriers.length));
+  }
+  return out;
+}
+function fftMagnitudes(samples){ // radix-2 FFT，回傳前半部 magnitude
+  let n=1; while(n<samples.length)n*=2; n=Math.min(n,16384);
+  const re=new Float64Array(n),im=new Float64Array(n);
+  for(let i=0;i<Math.min(n,samples.length);i++){const w=0.5-0.5*Math.cos(2*Math.PI*i/(n-1));re[i]=samples[i]*w;}
+  for(let i=1,j=0;i<n;i++){let bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;
+    if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]];}}
+  for(let len=2;len<=n;len*=2){const ang=-2*Math.PI/len;
+    for(let i=0;i<n;i+=len)for(let k=0;k<len/2;k++){
+      const wr=Math.cos(ang*k),wi=Math.sin(ang*k),a=i+k,b=i+k+len/2;
+      const tr=re[b]*wr-im[b]*wi,ti=re[b]*wi+im[b]*wr;
+      re[b]=re[a]-tr;im[b]=im[a]-ti;re[a]+=tr;im[a]+=ti;}}
+  const mag=new Float64Array(n/2);
+  for(let i=0;i<n/2;i++)mag[i]=Math.hypot(re[i],im[i])/n;
+  return mag;
+}
+const PRESETS={
+ '電鋼琴 E.Piano':{alg:2,fb:0.1,ops:[[1,.9,.005,.8,.35,.4],[14,.35,.002,.25,0,.2],[1,.55,.005,1.2,.25,.5],[7,.25,.002,.3,0,.2],[2,.3,.01,1,.2,.6],[1,.15,.01,.6,.1,.4]]},
+ '銅管 Brass':{alg:1,fb:0.15,ops:[[1,.95,.06,.5,.7,.25],[1,.7,.09,.6,.55,.25],[2,.3,.08,.5,.4,.25],[1,.6,.05,.6,.6,.25],[1,.55,.08,.6,.5,.25],[3,.2,.1,.4,.3,.2]]},
+ '鐘聲 Bell':{alg:0,fb:0.25,ops:[[1,.9,.002,2.5,.05,1.2],[3.01,.6,.002,1.8,.02,1],[4.16,.5,.002,1.2,.01,.8],[5.43,.4,.002,.9,0,.6],[6.79,.3,.002,.6,0,.4],[8.21,.25,.002,.4,0,.3]]},
+ '貝斯 Bass':{alg:4,fb:0.3,ops:[[1,1,.005,.5,.6,.2],[1,.5,.005,.3,.2,.15],[2,.45,.005,.25,.1,.12],[3,.3,.003,.15,0,.1],[0.5,.4,.005,.6,.4,.2],[1,.2,.003,.2,0,.1]]},
+ '弦樂墊 Pad':{alg:3,fb:0.05,ops:[[1,.6,.6,1,.8,1.2],[2,.35,.7,1,.7,1.2],[1.005,.55,.65,1,.8,1.2],[3,.2,.8,1,.6,1.2],[0.5,.5,.6,1,.75,1.2],[1,.45,.9,1,.5,1.2]]},
+ '木琴 Marimba':{alg:2,fb:0,ops:[[1,.95,.002,.35,.02,.15],[4,.5,.002,.15,0,.08],[2,.5,.002,.3,.01,.12],[9,.25,.001,.08,0,.05],[3,.35,.002,.25,0,.1],[12,.15,.001,.06,0,.04]]},
+};
+const state={algorithm:0,feedback:0.1,volume:0.7,
+  ops:[defaultOp(1,.9),defaultOp(1,.6),defaultOp(2,.4),defaultOp(1,.5),defaultOp(3,.3),defaultOp(1,.35)]};
+function loadPreset(name){
+  const p=PRESETS[name]; if(!p)return false;
+  state.algorithm=p.alg; state.feedback=p.fb;
+  state.ops=p.ops.map(([ratio,level,a,d,s,r])=>({ratio,level,a,d,s,r}));
+  syncUI(); return true;
+}
+function setAlgorithm(i){ if(i<0||i>=ALGORITHMS.length)return false; state.algorithm=i; syncUI(); return true; }
+function routingText(alg){
+  const lines=[];
+  for(let o=5;o>=0;o--){
+    const targets=alg.edges.filter(([a])=>a===o).map(([,b])=>'OP'+(b+1));
+    const role=alg.carriers.includes(o)?'▶ 輸出':(targets.length?'→ '+targets.join(', '):'（未使用）');
+    lines.push('OP'+(o+1)+'  '+role+(alg.carriers.includes(o)&&targets.length?'，亦調變 '+targets.join(', '):''));
+  }
+  return lines.join('\n');
+}
+/* ---------- WebAudio 即時演奏 ---------- */
+let actx=null,master=null,analyser=null; const voices=new Map();
+function ensureAudio(){
+  if(actx){ if(actx.resume)actx.resume(); return actx; }
+  const AC=window.AudioContext||window.webkitAudioContext; if(!AC)return null;
+  actx=new AC(); master=actx.createGain(); master.gain.value=state.volume;
+  analyser=actx.createAnalyser(); analyser.fftSize=2048;
+  master.connect(analyser); analyser.connect(actx.destination); drawLive();
+  return actx;
+}
+function noteOn(midi){
+  const ctx=ensureAudio(); if(!ctx||voices.has(midi))return false;
+  const freq=midiToFreq(midi), alg=ALGORITHMS[state.algorithm], t=ctx.currentTime;
+  const oscs=[],gains=[];
+  for(let o=0;o<6;o++){
+    const op=state.ops[o], osc=ctx.createOscillator(), g=ctx.createGain();
+    osc.type='sine'; osc.frequency.value=freq*op.ratio;
+    const isCarrier=alg.carriers.includes(o);
+    const peak=isCarrier? op.level/Math.sqrt(alg.carriers.length) : op.level*5*freq*op.ratio; // 偏差 Hz ≈ 指數×調變頻率
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.linearRampToValueAtTime(Math.max(peak,0.0002),t+Math.max(op.a,0.003));
+    g.gain.linearRampToValueAtTime(Math.max(peak*op.s,0.0002),t+Math.max(op.a,0.003)+Math.max(op.d,0.01));
+    osc.connect(g); oscs.push(osc); gains.push(g);
+  }
+  alg.edges.forEach(([a,b])=>gains[a].connect(oscs[b].frequency));
+  if(state.feedback>0){const fb=ctx.createGain();fb.gain.value=state.feedback*0.6;gains[5].connect(fb);fb.connect(oscs[5].frequency);}
+  alg.carriers.forEach(c=>gains[c].connect(master));
+  oscs.forEach(o=>o.start(t));
+  voices.set(midi,{oscs,gains});
+  const el=document.getElementById('now'); if(el)el.textContent='演奏中：'+noteName(midi)+'（'+freq.toFixed(1)+' Hz）';
+  return true;
+}
+function noteOff(midi){
+  const v=voices.get(midi); if(!v||!actx)return false; voices.delete(midi);
+  const t=actx.currentTime;
+  v.gains.forEach((g,o)=>{const r=Math.max(state.ops[o].r,0.03);
+    try{g.gain.cancelScheduledValues(t);g.gain.setValueAtTime(Math.max(g.gain.value,0.0002),t);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+r);}catch(e){}});
+  v.oscs.forEach(o=>{try{o.stop(t+1.6);}catch(e){}});
+  return true;
+}
+function allNotesOff(){[...voices.keys()].forEach(noteOff);}
+/* ---------- UI ---------- */
+const $=id=>document.getElementById(id);
+const PARAMS=[['ratio','Ratio',0.25,16,0.01],['level','Level',0,1,0.01],['a','Attack',0.001,2,0.001],['d','Decay',0.01,3,0.01],['s','Sustain',0,1,0.01],['r','Release',0.02,3,0.01]];
+function buildUI(){
+  $('alg').innerHTML=ALGORITHMS.map((a,i)=>'<option value="'+i+'">'+a.name+'</option>').join('');
+  $('preset').innerHTML=Object.keys(PRESETS).map(n=>'<option>'+n+'</option>').join('');
+  $('ops').innerHTML=state.ops.map((op,o)=>
+    '<div class="op" id="op'+o+'"><h3>OP'+(o+1)+' <span class="tag" id="tag'+o+'"></span></h3>'+
+    PARAMS.map(([k,label,min,max,step])=>'<label>'+label+
+      '<input type="range" data-op="'+o+'" data-k="'+k+'" min="'+min+'" max="'+max+'" step="'+step+'" value="'+op[k]+'">'+
+      '<output id="out'+o+k+'">'+(+op[k]).toFixed(2)+'</output></label>').join('')+'</div>').join('');
+  document.querySelectorAll('#ops input').forEach(inp=>inp.addEventListener('input',()=>{
+    const o=+inp.dataset.op,k=inp.dataset.k; state.ops[o][k]=parseFloat(inp.value);
+    $('out'+o+k).textContent=parseFloat(inp.value).toFixed(2);
+  }));
+  const keys=$('keys'); let html='';
+  for(let m=60;m<=83;m++){const black=[1,3,6,8,10].includes(m%12);
+    html+='<div class="key'+(black?' black':'')+'" data-midi="'+m+'" role="button" aria-label="'+noteName(m)+'">'+(black?'':noteName(m))+'</div>';}
+  keys.innerHTML=html;
+  keys.querySelectorAll('.key').forEach(k=>{const m=+k.dataset.midi;
+    const on=e=>{e.preventDefault();k.classList.add('playing');noteOn(m);};
+    const off=()=>{k.classList.remove('playing');noteOff(m);};
+    k.addEventListener('pointerdown',on);k.addEventListener('pointerup',off);
+    k.addEventListener('pointerleave',off);k.addEventListener('pointercancel',off);});
+  $('alg').addEventListener('change',e=>setAlgorithm(+e.target.value));
+  $('loadPreset').addEventListener('click',()=>loadPreset($('preset').value));
+  $('feedback').addEventListener('input',e=>{state.feedback=parseFloat(e.target.value);$('fbOut').textContent=state.feedback.toFixed(2);});
+  $('vol').addEventListener('input',e=>{state.volume=parseFloat(e.target.value);if(master)master.gain.value=state.volume;});
+  $('panic').addEventListener('click',allNotesOff);
+  $('demo').addEventListener('click',()=>{ensureAudio();
+    [60,64,67,72,67,64,60].forEach((m,i)=>{setTimeout(()=>noteOn(m),i*260);setTimeout(()=>noteOff(m),i*260+420);});});
+  $('preview').addEventListener('click',drawPreview);
+  const keyMap={a:60,w:61,s:62,e:63,d:64,f:65,t:66,g:67,y:68,h:69,u:70,j:71,k:72};
+  window.addEventListener('keydown',e=>{if(e.repeat)return;const m=keyMap[e.key.toLowerCase()];if(m)noteOn(m);});
+  window.addEventListener('keyup',e=>{const m=keyMap[e.key.toLowerCase()];if(m)noteOff(m);});
+  syncUI(); drawPreview();
+}
+function syncUI(){
+  if(!$('alg'))return;
+  $('alg').value=state.algorithm; $('feedback').value=state.feedback;
+  $('fbOut').textContent=state.feedback.toFixed(2);
+  const alg=ALGORITHMS[state.algorithm];
+  $('algDesc').textContent=alg.desc+' 載波：'+alg.carriers.map(c=>'OP'+(c+1)).join('、');
+  $('routing').textContent=routingText(alg);
+  state.ops.forEach((op,o)=>{
+    const card=$('op'+o); if(!card)return;
+    card.classList.toggle('carrier',alg.carriers.includes(o));
+    $('tag'+o).textContent=alg.carriers.includes(o)?'載波 Carrier':'調變器 Modulator';
+    PARAMS.forEach(([k])=>{const inp=card.querySelector('[data-k="'+k+'"]');
+      if(inp)inp.value=op[k]; const out=$('out'+o+k); if(out)out.textContent=(+op[k]).toFixed(2);});
+  });
+}
+function drawBars(mags,sr,label){
+  const cv=$('spec'); if(!cv||!cv.getContext)return; const g=cv.getContext('2d'); if(!g)return;
+  const W=cv.width,H=cv.height; g.fillStyle='#0a0d17';g.fillRect(0,0,W,H);
+  let peak=0,peakBin=0; for(let i=1;i<mags.length;i++)if(mags[i]>peak){peak=mags[i];peakBin=i;}
+  g.fillStyle='#e07b39';
+  const bins=Math.min(mags.length,512);
+  for(let i=1;i<bins;i++){const x=Math.log(i)/Math.log(bins)*W;
+    const h=peak? Math.min(H,(mags[i]/peak)*H*0.92):0; g.fillRect(x,H-h,Math.max(1,W/bins),h);}
+  g.fillStyle='#c4cdea';g.font='13px sans-serif';
+  g.fillText(label+'　峰值約 '+(peakBin*sr/(mags.length*2)).toFixed(0)+' Hz（對數頻率軸）',10,18);
+  $('specInfo').textContent=label+'，峰值約 '+(peakBin*sr/(mags.length*2)).toFixed(0)+' Hz';
+}
+function drawPreview(){
+  const sr=44100,buf=renderFM({freq:midiToFreq(60),duration:0.5,sampleRate:sr,algorithm:state.algorithm,feedback:state.feedback,ops:state.ops});
+  drawBars(fftMagnitudes(buf),sr,'C4 離線渲染頻譜');
+}
+function drawLive(){
+  if(!analyser||!window.requestAnimationFrame)return;
+  const data=new Uint8Array(analyser.frequencyBinCount);
+  const tick=()=>{ if(!analyser)return; analyser.getByteFrequencyData(data);
+    if(voices.size)drawBars(Array.from(data).map(v=>v/255),actx.sampleRate,'即時頻譜');
+    window.requestAnimationFrame(tick); };
+  tick();
+}
+buildUI(); // script 位於 body 結尾，DOM 已就緒
+window.__app={ALGORITHMS,PRESETS,state,midiToFreq,noteName,envelopeValue,sidebandFrequencies,
+  besselJ,validateAlgorithm,renderFM,fftMagnitudes,loadPreset,setAlgorithm,routingText,noteOn,noteOff,allNotesOff,voices};
+</script></body></html>
